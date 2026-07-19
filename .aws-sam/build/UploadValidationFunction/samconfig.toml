@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "UploadValidationApi"
+resolve_s3 = true
+s3_prefix = "UploadValidationApi"
+region = "us-east-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "CognitoRegion=\"us-east-1\" CognitoUserPoolId=\"us-east-1_aGxVQx0Bj\" CognitoAppClientId=\"6uhes7qvg1njhckigephhvkm0m\" S3Bucket=\"legaldoc-upload-dev-east2\""
+image_repositories = []
+
+[default.global.parameters]
+region = "us-east-2"

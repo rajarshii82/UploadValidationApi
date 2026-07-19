@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from datetime import datetime
 from functools import lru_cache
@@ -14,17 +15,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwk, jwt
 from jose.utils import base64url_decode
+from mangum import Mangum
 import psycopg
 from psycopg import Error as PsycopgError
 from psycopg.errors import ForeignKeyViolation
 from pydantic import BaseModel, Field
 
 
-AWS_REGION = "us-east-1"
-S3_BUCKET = "legaldoc-upload-dev"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(level=LOG_LEVEL)
+logger = logging.getLogger(__name__)
+logger.setLevel(LOG_LEVEL)
 
-AWS_ACCESS_KEY_ID = os.environ["AWS_ACCESS_KEY_ID"]
-AWS_SECRET_ACCESS_KEY = os.environ["AWS_SECRET_ACCESS_KEY"]
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-2")
+S3_BUCKET = os.environ.get("S3_BUCKET", "legaldoc-upload-dev-east2")
+
+AWS_ACCESS_KEY_ID = os.environ.get("AWS_ACCESS_KEY_ID")
+AWS_SECRET_ACCESS_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY")
+AWS_SESSION_TOKEN = os.environ.get("AWS_SESSION_TOKEN")
 
 COGNITO_REGION = os.environ["COGNITO_REGION"]
 COGNITO_USER_POOL_ID = os.environ["COGNITO_USER_POOL_ID"]
@@ -39,10 +47,31 @@ COGNITO_ISSUER = (
 )
 COGNITO_JWKS_URL = f"{COGNITO_ISSUER}/.well-known/jwks.json"
 FRONTEND_ORIGINS = [
-    "http://10.0.0.156:3000",
     "http://localhost:3000",
-    "http://127.0.0.1:3000",
+    "https://feature-amplify-ready.d19c918citw9a2.amplifyapp.com",
 ]
+
+
+def summarize_jwks(jwks: dict[str, Any] | None) -> dict[str, Any]:
+    keys = jwks.get("keys", []) if jwks else []
+    return {
+        "keys_count": len(keys),
+        "kids": [key.get("kid") for key in keys],
+        "key_types": [key.get("kty") for key in keys],
+        "key_uses": [key.get("use") for key in keys],
+        "algorithms": [key.get("alg") for key in keys],
+    }
+
+
+def summarize_jwt_headers(token_headers: dict[str, Any] | None) -> dict[str, Any]:
+    if not token_headers:
+        return {}
+    return {
+        "kid": token_headers.get("kid"),
+        "alg": token_headers.get("alg"),
+        "typ": token_headers.get("typ"),
+    }
+
 
 app = FastAPI(title="LegalDoc Upload Validation API")
 login_app = app
@@ -80,12 +109,25 @@ class PresignedUrlResponse(BaseModel):
 def get_cognito_jwks() -> dict[str, Any]:
     try:
         with urlopen(COGNITO_JWKS_URL, timeout=10) as response:
-            return json.loads(response.read().decode("utf-8"))
+            jwks = json.loads(response.read().decode("utf-8"))
+            logger.info(
+                "Fetched Cognito JWKS | jwks=%s",
+                json.dumps(summarize_jwks(jwks), default=str),
+            )
+            return jwks
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.warning("Unable to fetch Cognito signing keys", exc_info=exc)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unable to fetch Cognito signing keys. Check Cognito user pool config.",
         ) from exc
+
+
+def find_signing_key(key_id: str | None) -> dict[str, Any] | None:
+    for key in get_cognito_jwks().get("keys", []):
+        if key.get("kid") == key_id:
+            return key
+    return None
 
 
 def get_signing_key(token: str) -> dict[str, Any]:
@@ -99,9 +141,30 @@ def get_signing_key(token: str) -> dict[str, Any]:
 
     jwks = get_cognito_jwks()
     key_id = token_headers.get("kid")
-    for key in jwks.get("keys", []):
-        if key.get("kid") == key_id:
-            return key
+    logger.info(
+        "Looking up Cognito JWT signing key | jwt_headers=%s | jwks=%s",
+        json.dumps(summarize_jwt_headers(token_headers), default=str),
+        json.dumps(summarize_jwks(jwks), default=str),
+    )
+    signing_key = find_signing_key(key_id)
+    if signing_key is not None:
+        return signing_key
+
+    get_cognito_jwks.cache_clear()
+    logger.info(
+        "Cognito JWT signing key not found in cached JWKS; refreshed cache | kid=%s",
+        key_id,
+    )
+    signing_key = find_signing_key(key_id)
+    if signing_key is not None:
+        return signing_key
+
+    logger.warning(
+        "JWT signing key not found after JWKS refresh | jwt_headers=%s | jwks=%s | cognito_jwks_url=%s",
+        json.dumps(summarize_jwt_headers(token_headers), default=str),
+        json.dumps(summarize_jwks(get_cognito_jwks()), default=str),
+        COGNITO_JWKS_URL,
+    )
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -182,13 +245,18 @@ def clean_s3_path_part(value: str) -> str:
 
 @lru_cache(maxsize=1)
 def get_s3_client():
-    return boto3.client(
-        "s3",
-        region_name=AWS_REGION,
-        aws_access_key_id=AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-        config=Config(signature_version="s3v4"),
-    )
+    client_kwargs: dict[str, Any] = {
+        "region_name": AWS_REGION,
+        "endpoint_url": f"https://s3.{AWS_REGION}.amazonaws.com",
+        "config": Config(signature_version="s3v4"),
+    }
+    if AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY:
+        client_kwargs["aws_access_key_id"] = AWS_ACCESS_KEY_ID
+        client_kwargs["aws_secret_access_key"] = AWS_SECRET_ACCESS_KEY
+        if AWS_SESSION_TOKEN:
+            client_kwargs["aws_session_token"] = AWS_SESSION_TOKEN
+
+    return boto3.client("s3", **client_kwargs)
 
 
 def save_document(
@@ -299,3 +367,6 @@ def create_presigned_url(
         expiresIn=PRESIGNED_URL_EXPIRES_SECONDS,
         cognitoSub=cognito_sub,
     )
+
+
+handler = Mangum(app)

@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: LegalDoc Upload Validation API
+Parameters:
+  PostgresUrl:
+    Type: String
+    NoEcho: true
+    Description: PostgreSQL connection URL used by the API.
+  CognitoRegion:
+    Type: String
+    Description: AWS region for the Cognito user pool.
+  CognitoUserPoolId:
+    Type: String
+    Description: Cognito user pool ID used to validate JWTs.
+  CognitoAppClientId:
+    Type: String
+    Description: Cognito app client ID used to validate JWTs.
+  S3Bucket:
+    Type: String
+    Default: legaldoc-upload-dev-east2
+    Description: S3 bucket used for document uploads.
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 512
+    Architectures:
+    - x86_64
+  HttpApi:
+    CorsConfiguration:
+      AllowCredentials: true
+      AllowHeaders:
+      - Authorization
+      - Content-Type
+      - Accept
+      AllowMethods:
+      - GET
+      - POST
+      - OPTIONS
+      AllowOrigins:
+      - http://localhost:3000
+      - https://feature-amplify-ready.d19c918citw9a2.amplifyapp.com
+      MaxAge: 600
+Resources:
+  UploadValidationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: UploadValidationFunction
+      Handler: main.handler
+      Environment:
+        Variables:
+          POSTGRES_URL:
+            Ref: PostgresUrl
+          COGNITO_REGION:
+            Ref: CognitoRegion
+          COGNITO_USER_POOL_ID:
+            Ref: CognitoUserPoolId
+          COGNITO_APP_CLIENT_ID:
+            Ref: CognitoAppClientId
+          S3_BUCKET:
+            Ref: S3Bucket
+      Policies:
+      - S3WritePolicy:
+          BucketName:
+            Ref: S3Bucket
+      Events:
+        RootApi:
+          Type: HttpApi
+          Properties:
+            Path: /
+            Method: ANY
+        ProxyApi:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY
+    Metadata:
+      SamResourceId: UploadValidationFunction
+Outputs:
+  ApiUrl:
+    Description: HTTP API endpoint URL.
+    Value:
+      Fn::Sub: https://${ServerlessHttpApi}.execute-api.${AWS::Region}.amazonaws.com
